@@ -62,6 +62,11 @@ async function getTargetTab(allowTvTab = false) {
       persistSessionState();
     }
   }
+  if (!allowTvTab) {
+    const audibleTabs = await chrome.tabs.query({ audible: true }).catch(() => []);
+    const playingTab = audibleTabs.find((t) => t.id !== tvTabId && t.url && !t.url.startsWith('chrome://'));
+    if (playingTab) return playingTab;
+  }
   return null;
 }
 

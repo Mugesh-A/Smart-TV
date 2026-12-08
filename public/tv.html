@@ -669,9 +669,9 @@
               <span class="status-dot" id="remoteDot"></span>
               <span id="remoteStatusText">Waiting for phone remote...</span>
             </div>
-            <div class="status-pill" id="extPill" title="Load smart-tv-remote/extension in chrome://extensions for full tab & media remote control">
+            <div class="status-pill" id="extPill" style="cursor:pointer;" title="Click for 1-time Chrome Extension setup">
               <span class="status-dot" id="extDot"></span>
-              <span id="extStatusText">New Tab Mode (Extension optional)</span>
+              <span id="extStatusText">New Tab Mode (Click for Extension Setup)</span>
             </div>
           </div>
         </div>
@@ -740,6 +740,24 @@
           <button class="tv-btn primary" id="submitAddBtn" type="submit">Add to TV</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Extension Setup Modal -->
+  <div class="modal-backdrop" id="extModal">
+    <div class="modal-card">
+      <h3 class="modal-title">Enable Live Video Time &amp; Full Remote Control</h3>
+      <p class="modal-desc">Load the included Chrome Extension once so your phone displays live video timestamps (MM:SS) and seeks directly inside Chrome tabs:</p>
+      <ol style="color:#cbd5e1;font-size:1rem;line-height:1.7;padding-left:20px;margin-bottom:18px;">
+        <li>Open <code style="color:#7dd3fc;">chrome://extensions</code> in this Chrome browser.</li>
+        <li>Enable <strong>Developer mode</strong> (top-right toggle).</li>
+        <li>Click <strong>Load unpacked</strong> and select this folder:</li>
+      </ol>
+      <div class="qr-url-big" id="extPathBox" style="width:100%;font-size:0.95rem;margin-bottom:18px;">c:\salesforce\job hunt\smart-tv-remote\extension</div>
+      <div class="modal-actions">
+        <button class="tv-btn" id="copyExtPathBtn" type="button">Copy Folder Path</button>
+        <button class="tv-btn primary" id="closeExtModalBtn" type="button">Done</button>
+      </div>
     </div>
   </div>
 
@@ -986,6 +1004,16 @@
     document.getElementById('cancelAddBtn').addEventListener('click', closeAddModal);
     document.getElementById('pairCard').addEventListener('click', () => qrModal.classList.add('open'));
     document.getElementById('closeQrBtn').addEventListener('click', () => qrModal.classList.remove('open'));
+    document.getElementById('extPill').addEventListener('click', () => document.getElementById('extModal').classList.add('open'));
+    document.getElementById('closeExtModalBtn').addEventListener('click', () => document.getElementById('extModal').classList.remove('open'));
+    document.getElementById('copyExtPathBtn').addEventListener('click', async () => {
+      const pathText = document.getElementById('extPathBox').textContent;
+      try {
+        await navigator.clipboard.writeText(pathText);
+        document.getElementById('copyExtPathBtn').textContent = 'Copied!';
+        setTimeout(() => { document.getElementById('copyExtPathBtn').textContent = 'Copy Folder Path'; }, 1800);
+      } catch (_) {}
+    });
     document.getElementById('overlayHomeBtn').addEventListener('click', () => socket.emit('remote:action', { action: 'home' }));
 
     addAppForm.addEventListener('submit', (e) => {
@@ -1044,6 +1072,9 @@
       pairQrLarge.src = info.qrDataUrl;
       pairUrlText.textContent = info.remoteUrl;
       pairUrlLarge.textContent = info.remoteUrl;
+      if (info.extensionPath) {
+        document.getElementById('extPathBox').textContent = info.extensionPath;
+      }
     });
 
     socket.on('tv:state', (state) => {

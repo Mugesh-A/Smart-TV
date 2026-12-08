@@ -374,7 +374,14 @@ async function getPairInfo() {
         light: '#FFFFFF'
       }
     });
-    cachedPairInfo = { localIp, port: PORT, tvUrl, remoteUrl, qrDataUrl };
+    cachedPairInfo = {
+      localIp,
+      port: PORT,
+      tvUrl,
+      remoteUrl,
+      qrDataUrl,
+      extensionPath: path.join(__dirname, 'extension')
+    };
   }
   return cachedPairInfo;
 }
