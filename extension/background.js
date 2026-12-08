@@ -7,6 +7,26 @@ let activeAppTabId = null;
 let tvTabId = null;
 const appTabIds = new Set();
 
+async function restoreSessionState() {
+  try {
+    const data = await chrome.storage.session.get(['activeAppTabId', 'tvTabId', 'appTabIds']);
+    if (typeof data.activeAppTabId === 'number') activeAppTabId = data.activeAppTabId;
+    if (typeof data.tvTabId === 'number') tvTabId = data.tvTabId;
+    if (Array.isArray(data.appTabIds)) {
+      appTabIds.clear();
+      for (const id of data.appTabIds) appTabIds.add(id);
+    }
+  } catch (_) {}
+}
+
+function persistSessionState() {
+  chrome.storage.session.set({
+    activeAppTabId,
+    tvTabId,
+    appTabIds: Array.from(appTabIds)
+  }).catch(() => {});
+}
+
 function sendToServer(payload) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
@@ -18,12 +38,13 @@ async function findTvTab() {
   const match = tabs.find((t) => t.url && /^https?:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.)[^/]*\/tv/i.test(t.url));
   if (match) {
     tvTabId = match.id;
+    persistSessionState();
     return match;
   }
   return null;
 }
 
-async function getTargetAppTab() {
+async function getTargetTab(allowTvTab = false) {
   if (activeAppTabId !== null) {
     try {
       const tab = await chrome.tabs.get(activeAppTabId);
@@ -31,13 +52,13 @@ async function getTargetAppTab() {
     } catch (_) {
       appTabIds.delete(activeAppTabId);
       activeAppTabId = null;
+      persistSessionState();
     }
   }
   const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (active && active.id !== tvTabId && active.url && !active.url.startsWith('chrome://')) {
-    return active;
-  }
-  return null;
+  if (!active || !active.url || active.url.startsWith('chrome://')) return null;
+  if (!allowTvTab && active.id === tvTabId) return null;
+  return active;
 }
 
 function stopMediaPoller() {
@@ -48,7 +69,7 @@ function stopMediaPoller() {
 }
 
 async function pollTabMedia() {
-  const tab = await getTargetAppTab();
+  const tab = await getTargetTab(false);
   if (!tab || !tab.id) return;
 
   try {
@@ -98,9 +119,7 @@ async function pollTabMedia() {
         mediaState: results[0].result
       });
     }
-  } catch (_) {
-    // Ignore restricted pages during navigation
-  }
+  } catch (_) {}
 }
 
 function startMediaPoller() {
@@ -124,6 +143,7 @@ async function handleLaunch(app) {
   const newTab = await chrome.tabs.create(createOpts);
   activeAppTabId = newTab.id;
   appTabIds.add(newTab.id);
+  persistSessionState();
 
   if (tvTab && tvTab.windowId !== undefined) {
     await chrome.windows.update(tvTab.windowId, { focused: true }).catch(() => {});
@@ -146,6 +166,7 @@ async function handleHome() {
   }
   appTabIds.clear();
   activeAppTabId = null;
+  persistSessionState();
 
   const tvTab = await findTvTab();
   if (tvTab) {
@@ -155,8 +176,8 @@ async function handleHome() {
   sendToServer({ type: 'app:closed' });
 }
 
-async function runInActiveTab(func, args = []) {
-  const tab = await getTargetAppTab();
+async function runInTab(func, args = [], allowTvTab = false) {
+  const tab = await getTargetTab(allowTvTab);
   if (!tab || !tab.id) return null;
   try {
     const res = await chrome.scripting.executeScript({
@@ -172,6 +193,8 @@ async function runInActiveTab(func, args = []) {
 }
 
 async function handleCommand(msg) {
+  await restoreSessionState();
+
   switch (msg.type) {
     case 'launch':
       await handleLaunch(msg.app);
@@ -182,19 +205,22 @@ async function handleCommand(msg) {
       break;
 
     case 'back': {
-      const tab = await getTargetAppTab();
+      const tab = await getTargetTab(false);
       if (tab && tab.id) {
-        await chrome.tabs.goBack(tab.id).catch(async () => {
-          await runInActiveTab(() => {
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-          });
-        });
+        try {
+          await chrome.tabs.goBack(tab.id);
+        } catch (_) {
+          await runInTab(() => {
+            if (window.history.length > 1) window.history.back();
+            else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          }, [], false);
+        }
       }
       break;
     }
 
     case 'refresh': {
-      const tab = await getTargetAppTab();
+      const tab = await getTargetTab(true);
       if (tab && tab.id) {
         await chrome.tabs.reload(tab.id).catch(() => {});
       }
@@ -202,41 +228,85 @@ async function handleCommand(msg) {
     }
 
     case 'scroll':
-      await runInActiveTab((dx, dy) => {
+      await runInTab((dx, dy) => {
+        const cur = window.__tvCursor || { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+        let target = document.elementFromPoint(cur.x, cur.y);
+        while (target && target !== document.body && target !== document.documentElement) {
+          const st = getComputedStyle(target);
+          if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && target.scrollHeight > target.clientHeight + 4) {
+            target.scrollBy({ left: dx, top: dy, behavior: 'auto' });
+            return;
+          }
+          target = target.parentElement;
+        }
         window.scrollBy({ left: dx, top: dy, behavior: 'auto' });
-      }, [msg.deltaX || 0, msg.deltaY || 0]);
+      }, [msg.deltaX || 0, msg.deltaY || 0], true);
       break;
 
     case 'pointer':
-      await runInActiveTab((payload) => {
+      await runInTab((payload) => {
         const { action, normX, normY, dx, dy } = payload;
         if (!window.__tvCursor) {
-          window.__tvCursor = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+          window.__tvCursor = { x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight / 2) };
         }
+        let dot = document.getElementById('__tv-remote-cursor');
+        if (!dot) {
+          dot = document.createElement('div');
+          dot.id = '__tv-remote-cursor';
+          Object.assign(dot.style, {
+            position: 'fixed',
+            width: '18px',
+            height: '18px',
+            borderRadius: '50%',
+            background: 'rgba(56, 189, 248, 0.9)',
+            border: '2px solid #ffffff',
+            boxShadow: '0 0 14px rgba(56, 189, 248, 0.9), 0 2px 8px rgba(0,0,0,0.6)',
+            pointerEvents: 'none',
+            zIndex: '2147483647',
+            transform: 'translate(-50%, -50%)',
+            transition: 'opacity 0.2s ease'
+          });
+          document.documentElement.appendChild(dot);
+        }
+
         let cx = window.__tvCursor.x;
         let cy = window.__tvCursor.y;
         if (action === 'tap') {
           cx = Math.max(0, Math.min(window.innerWidth - 1, Math.round(normX * window.innerWidth)));
           cy = Math.max(0, Math.min(window.innerHeight - 1, Math.round(normY * window.innerHeight)));
-          window.__tvCursor = { x: cx, y: cy };
         } else if (action === 'delta') {
           cx = Math.max(0, Math.min(window.innerWidth - 1, cx + (dx || 0)));
           cy = Math.max(0, Math.min(window.innerHeight - 1, cy + (dy || 0)));
-          window.__tvCursor = { x: cx, y: cy };
+        }
+        window.__tvCursor = { x: cx, y: cy };
+        dot.style.left = `${cx}px`;
+        dot.style.top = `${cy}px`;
+        dot.style.opacity = '1';
+
+        clearTimeout(window.__tvCursorHideTimer);
+        window.__tvCursorHideTimer = setTimeout(() => {
+          dot.style.opacity = '0.25';
+        }, 4000);
+
+        const el = document.elementFromPoint(cx, cy);
+        if (action === 'delta') {
+          el?.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: cx, clientY: cy }));
           return;
         }
-        const el = document.elementFromPoint(cx, cy);
+
         if (el) {
+          dot.style.transform = 'translate(-50%, -50%) scale(1.4)';
+          setTimeout(() => { dot.style.transform = 'translate(-50%, -50%) scale(1)'; }, 140);
           el.focus?.();
           el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
           el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
           el.click?.();
         }
-      }, [msg]);
+      }, [msg], true);
       break;
 
     case 'dpad':
-      await runInActiveTab((dir) => {
+      await runInTab((dir) => {
         const active = document.activeElement;
         if (dir === 'up') {
           window.scrollBy({ top: -180, behavior: 'smooth' });
@@ -253,11 +323,11 @@ async function handleCommand(msg) {
             if (v) v.paused ? v.play().catch(() => {}) : v.pause();
           }
         }
-      }, [msg.direction]);
+      }, [msg.direction], false);
       break;
 
     case 'type':
-      await runInActiveTab((text, key) => {
+      await runInTab((text, key) => {
         const el = document.activeElement;
         if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) {
           if (typeof text === 'string' && text.length > 0) {
@@ -286,11 +356,11 @@ async function handleCommand(msg) {
         } else if (key) {
           document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
         }
-      }, [msg.text || '', msg.key || '']);
+      }, [msg.text || '', msg.key || ''], true);
       break;
 
     case 'media':
-      await runInActiveTab((command, value) => {
+      await runInTab((command, value) => {
         const videos = Array.from(document.querySelectorAll('video'));
         const scored = videos.map((v) => {
           const rect = v.getBoundingClientRect();
@@ -336,7 +406,7 @@ async function handleCommand(msg) {
         } else if (command === 'seek' && typeof value === 'number') {
           v.currentTime = Math.max(0, Math.min(Number.isFinite(v.duration) ? v.duration : value, value));
         }
-      }, [msg.command, msg.value ?? null]);
+      }, [msg.command, msg.value ?? null], false);
       await pollTabMedia();
       break;
   }
@@ -355,6 +425,7 @@ function connect() {
   }
 
   ws.onopen = async () => {
+    await restoreSessionState();
     await findTvTab();
     sendToServer({ type: 'ext:hello' });
     if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -367,9 +438,7 @@ function connect() {
     try {
       const msg = JSON.parse(event.data);
       await handleCommand(msg);
-    } catch (_) {
-      // Ignore malformed messages
-    }
+    } catch (_) {}
   };
 
   ws.onclose = () => {
@@ -388,10 +457,11 @@ function scheduleReconnect() {
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connect();
-  }, 2500);
+  }, 2000);
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await restoreSessionState();
   if (appTabIds.has(tabId)) {
     appTabIds.delete(tabId);
     if (activeAppTabId === tabId) {
@@ -401,8 +471,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
         sendToServer({ type: 'app:closed' });
       }
     }
+    persistSessionState();
   }
-  if (tvTabId === tabId) tvTabId = null;
+  if (tvTabId === tabId) {
+    tvTabId = null;
+    persistSessionState();
+  }
 });
 
 chrome.alarms.create('keepAlive', { periodInMinutes: 1 });
@@ -412,4 +486,4 @@ chrome.alarms.onAlarm.addListener(() => {
 
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
-connect();
+restoreSessionState().then(connect);

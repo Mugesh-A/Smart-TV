@@ -242,9 +242,16 @@
     }
 
     /* Touchpad */
+    .touchpad-shell {
+      flex: 1;
+      min-height: 132px;
+      display: flex;
+      gap: 8px;
+    }
+
     .touchpad-card {
       flex: 1;
-      min-height: 120px;
+      min-height: 132px;
       border-radius: 22px;
       background: linear-gradient(180deg, rgba(24, 32, 52, 0.9), rgba(15, 23, 42, 0.95));
       border: 1px solid rgba(255, 255, 255, 0.12);
@@ -255,6 +262,49 @@
       flex-direction: column;
       justify-content: space-between;
       padding: 12px 14px;
+    }
+
+    .scroll-strip {
+      width: 52px;
+      border-radius: 20px;
+      background: linear-gradient(180deg, rgba(30, 41, 59, 0.85), rgba(15, 23, 42, 0.95));
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      touch-action: none;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 4px;
+      flex-shrink: 0;
+    }
+
+    .scroll-nudge {
+      width: 38px;
+      height: 32px;
+      border: none;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--muted);
+      font-size: 0.85rem;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+    }
+
+    .scroll-nudge:active {
+      background: rgba(56, 189, 248, 0.22);
+      color: #ffffff;
+    }
+
+    .scroll-strip-label {
+      writing-mode: vertical-rl;
+      transform: rotate(180deg);
+      font-size: 0.65rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: rgba(148, 163, 184, 0.7);
+      pointer-events: none;
     }
 
     .touchpad-header {
@@ -624,15 +674,23 @@
         </div>
       </div>
 
-      <div class="touchpad-card" id="touchpad">
-        <div class="touchpad-header">
-          <span class="touchpad-label">Touchpad</span>
-          <button class="mode-chip" id="touchModeToggle" type="button">Mode: Scroll + Tap</button>
+      <div class="touchpad-shell">
+        <div class="touchpad-card" id="touchpad">
+          <div class="touchpad-header">
+            <span class="touchpad-label">Mouse &amp; Pad</span>
+            <button class="mode-chip" id="touchModeToggle" type="button">1-Finger: Mouse</button>
+          </div>
+          <div class="touchpad-hint" id="touchpadHint">
+            Drag to move mouse &bull; Tap to click &bull; 2-finger or bar to scroll
+          </div>
+          <div></div>
         </div>
-        <div class="touchpad-hint" id="touchpadHint">
-          Swipe to scroll active page &bull; Tap to click
+
+        <div class="scroll-strip" id="scrollStrip" title="Drag up/down to scroll">
+          <button class="scroll-nudge" id="scrollUpBtn" type="button" aria-label="Scroll Up">&#9650;</button>
+          <span class="scroll-strip-label">SCROLL</span>
+          <button class="scroll-nudge" id="scrollDownBtn" type="button" aria-label="Scroll Down">&#9660;</button>
         </div>
-        <div></div>
       </div>
     </section>
 
@@ -756,7 +814,7 @@
 
     let wasPlaying = false;
     let isSeeking = false;
-    let pointerMode = 'scroll'; // 'scroll' | 'cursor'
+    let pointerMode = 'cursor'; // 'cursor' (default: mouse + tap + 2-finger/strip scroll) | 'scroll'
 
     function haptic(ms = 12) {
       if (navigator.vibrate) navigator.vibrate(ms);
@@ -811,30 +869,36 @@
       socket.emit('remote:action', { action: 'refresh' });
     });
 
-    // Touchpad (Swipe = Scroll, Tap = Click)
+    // Touchpad (Mouse Move + Tap Click + 2-Finger/Strip Scroll)
     const touchpad = document.getElementById('touchpad');
+    const scrollStrip = document.getElementById('scrollStrip');
     const touchModeToggle = document.getElementById('touchModeToggle');
     const touchpadHint = document.getElementById('touchpadHint');
 
     touchModeToggle.addEventListener('click', (e) => {
       e.stopPropagation();
       haptic(10);
-      if (pointerMode === 'scroll') {
-        pointerMode = 'cursor';
-        touchModeToggle.textContent = 'Mode: Cursor + Tap';
-        touchpadHint.textContent = 'Drag to move cursor • Tap to click';
-      } else {
+      if (pointerMode === 'cursor') {
         pointerMode = 'scroll';
-        touchModeToggle.textContent = 'Mode: Scroll + Tap';
-        touchpadHint.textContent = 'Swipe to scroll active page • Tap to click';
+        touchModeToggle.textContent = '1-Finger: Scroll';
+        touchpadHint.textContent = 'Swipe to scroll page • Tap to click';
+      } else {
+        pointerMode = 'cursor';
+        touchModeToggle.textContent = '1-Finger: Mouse';
+        touchpadHint.textContent = 'Drag to move mouse • Tap to click • 2-finger or bar to scroll';
       }
     });
 
-    let touchStartX = 0;
-    let touchStartY = 0;
-    let lastTouchX = 0;
-    let lastTouchY = 0;
+    const activeTouches = new Map();
+    let lastSingleX = 0;
+    let lastSingleY = 0;
+    let lastTwoFingerY = 0;
+    let lastTwoFingerX = 0;
     let movedDistance = 0;
+    let wasMultiTouch = false;
+    let pendingMoveX = 0;
+    let pendingMoveY = 0;
+    let moveFlushTimer = null;
     let pendingScrollX = 0;
     let pendingScrollY = 0;
     let scrollFlushTimer = null;
@@ -849,9 +913,22 @@
       setTimeout(() => dot.remove(), 480);
     }
 
+    function flushMove() {
+      moveFlushTimer = null;
+      if (Math.abs(pendingMoveX) >= 1 || Math.abs(pendingMoveY) >= 1) {
+        socket.emit('remote:pointer', {
+          type: 'delta',
+          dx: Math.round(pendingMoveX),
+          dy: Math.round(pendingMoveY)
+        });
+        pendingMoveX = 0;
+        pendingMoveY = 0;
+      }
+    }
+
     function flushScroll() {
       scrollFlushTimer = null;
-      if (pendingScrollX !== 0 || pendingScrollY !== 0) {
+      if (Math.abs(pendingScrollX) >= 1 || Math.abs(pendingScrollY) >= 1) {
         socket.emit('remote:scroll', {
           deltaX: Math.round(pendingScrollX),
           deltaY: Math.round(pendingScrollY)
@@ -861,49 +938,81 @@
       }
     }
 
+    function queueScroll(dx, dy) {
+      pendingScrollX += dx;
+      pendingScrollY += dy;
+      if (!scrollFlushTimer) {
+        scrollFlushTimer = setTimeout(flushScroll, 24);
+      }
+    }
+
     touchpad.addEventListener('pointerdown', (e) => {
       if (e.target === touchModeToggle) return;
       touchpad.setPointerCapture(e.pointerId);
-      touchStartX = e.clientX;
-      touchStartY = e.clientY;
-      lastTouchX = e.clientX;
-      lastTouchY = e.clientY;
-      movedDistance = 0;
+      activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (activeTouches.size === 1) {
+        lastSingleX = e.clientX;
+        lastSingleY = e.clientY;
+        movedDistance = 0;
+        wasMultiTouch = false;
+      } else if (activeTouches.size >= 2) {
+        wasMultiTouch = true;
+        const pts = Array.from(activeTouches.values());
+        lastTwoFingerX = (pts[0].x + pts[1].x) / 2;
+        lastTwoFingerY = (pts[0].y + pts[1].y) / 2;
+      }
     });
 
     touchpad.addEventListener('pointermove', (e) => {
-      if (!touchpad.hasPointerCapture(e.pointerId)) return;
-      const dx = e.clientX - lastTouchX;
-      const dy = e.clientY - lastTouchY;
-      lastTouchX = e.clientX;
-      lastTouchY = e.clientY;
+      if (!activeTouches.has(e.pointerId)) return;
+      activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (activeTouches.size >= 2) {
+        const pts = Array.from(activeTouches.values());
+        const cx = (pts[0].x + pts[1].x) / 2;
+        const cy = (pts[0].y + pts[1].y) / 2;
+        const dx = cx - lastTwoFingerX;
+        const dy = cy - lastTwoFingerY;
+        lastTwoFingerX = cx;
+        lastTwoFingerY = cy;
+        queueScroll(-dx * 2.2, -dy * 2.5);
+        return;
+      }
+
+      if (wasMultiTouch) return;
+      const dx = e.clientX - lastSingleX;
+      const dy = e.clientY - lastSingleY;
+      lastSingleX = e.clientX;
+      lastSingleY = e.clientY;
       movedDistance += Math.hypot(dx, dy);
 
       if (pointerMode === 'scroll') {
-        pendingScrollX += -dx * 2.2;
-        pendingScrollY += -dy * 2.4;
-        if (!scrollFlushTimer) {
-          scrollFlushTimer = setTimeout(flushScroll, 28);
-        }
+        queueScroll(-dx * 2.2, -dy * 2.5);
       } else {
-        socket.emit('remote:pointer', {
-          type: 'delta',
-          dx: dx * 1.8,
-          dy: dy * 1.8
-        });
+        pendingMoveX += dx * 2.1;
+        pendingMoveY += dy * 2.1;
+        if (!moveFlushTimer) {
+          moveFlushTimer = setTimeout(flushMove, 20);
+        }
       }
     });
 
     touchpad.addEventListener('pointerup', (e) => {
-      if (!touchpad.hasPointerCapture(e.pointerId)) return;
-      touchpad.releasePointerCapture(e.pointerId);
+      if (!activeTouches.has(e.pointerId)) return;
+      activeTouches.delete(e.pointerId);
+      try { touchpad.releasePointerCapture(e.pointerId); } catch (_) {}
 
+      if (moveFlushTimer) {
+        clearTimeout(moveFlushTimer);
+        flushMove();
+      }
       if (scrollFlushTimer) {
         clearTimeout(scrollFlushTimer);
         flushScroll();
       }
 
-      if (movedDistance < 12) {
+      if (activeTouches.size === 0 && !wasMultiTouch && movedDistance < 12) {
         haptic(14);
         spawnRipple(e.clientX, e.clientY);
         if (pointerMode === 'cursor') {
@@ -915,6 +1024,42 @@
           socket.emit('remote:pointer', { type: 'tap', normX, normY });
         }
       }
+    });
+
+    touchpad.addEventListener('pointercancel', (e) => {
+      activeTouches.delete(e.pointerId);
+    });
+
+    // Dedicated Scroll Strip (1-finger scroll + nudge buttons)
+    let stripLastY = 0;
+    scrollStrip.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('.scroll-nudge')) return;
+      scrollStrip.setPointerCapture(e.pointerId);
+      stripLastY = e.clientY;
+    });
+    scrollStrip.addEventListener('pointermove', (e) => {
+      if (!scrollStrip.hasPointerCapture(e.pointerId)) return;
+      const dy = e.clientY - stripLastY;
+      stripLastY = e.clientY;
+      queueScroll(0, -dy * 2.8);
+    });
+    scrollStrip.addEventListener('pointerup', (e) => {
+      if (scrollStrip.hasPointerCapture(e.pointerId)) {
+        scrollStrip.releasePointerCapture(e.pointerId);
+      }
+      if (scrollFlushTimer) {
+        clearTimeout(scrollFlushTimer);
+        flushScroll();
+      }
+    });
+
+    document.getElementById('scrollUpBtn').addEventListener('click', () => {
+      haptic(10);
+      socket.emit('remote:scroll', { deltaX: 0, deltaY: -220 });
+    });
+    document.getElementById('scrollDownBtn').addEventListener('click', () => {
+      haptic(10);
+      socket.emit('remote:scroll', { deltaX: 0, deltaY: 220 });
     });
 
     // Media Controls

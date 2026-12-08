@@ -1062,6 +1062,10 @@
       window.scrollBy({ top: deltaY, behavior: 'smooth' });
     });
 
+    socket.on('tv:reload', () => {
+      window.location.reload();
+    });
+
     let toastTimer = null;
     socket.on('tv:toast', ({ message }) => {
       if (!message) return;

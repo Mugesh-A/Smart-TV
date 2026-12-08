@@ -8,6 +8,9 @@ const { Server } = require('socket.io');
 const { WebSocketServer } = require('ws');
 const puppeteer = require('puppeteer');
 const QRCode = require('qrcode');
+const { WinInputController } = require('./win-input');
+
+const winInput = new WinInputController();
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const APPS_FILE = path.join(__dirname, 'apps.json');
@@ -325,6 +328,7 @@ let tvPage = null;
 let tvBrowserPromise = null;
 let activePage = null;
 const appPages = new Set();
+let openedNativeTab = false;
 let mediaPollTimer = null;
 let cursorPos = { x: 640, y: 360 };
 let cachedPairInfo = null;
@@ -663,6 +667,7 @@ async function launchApp(appItem) {
   // Priority 2: Open directly as a new tab in the user's already-installed Google Chrome (no Chrome for Testing)
   if (process.env.USE_PUPPETEER !== 'true') {
     openTabInExistingChrome(appItem.url);
+    openedNativeTab = true;
     tvState.mode = 'home';
     tvState.isLaunching = false;
     tvState.activeApp = appItem;
@@ -994,14 +999,18 @@ io.on('connection', async (socket) => {
     if (action === 'home') {
       if (isExtensionConnected()) {
         sendToExtension({ type: 'home' });
+      } else if (openedNativeTab && process.platform === 'win32') {
+        openedNativeTab = false;
+        winInput.pressKeys(0x11, 0x57); // Ctrl+W closes active app tab
       }
       await closeActiveBrowser();
       return;
     }
 
     if (action === 'back') {
-      if (tvState.mode === 'browser' && isExtensionConnected()) {
+      if (isExtensionConnected()) {
         sendToExtension({ type: 'back' });
+        io.emit('tv:close-modals');
         return;
       }
       if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
@@ -1013,23 +1022,30 @@ io.on('connection', async (socket) => {
         } catch (_) {
           await activePage.keyboard.press('Escape').catch(() => {});
         }
-      } else {
-        io.emit('tv:close-modals');
+        return;
       }
+      if (process.platform === 'win32') {
+        winInput.pressKeys(0x12, 0x25); // Alt+Left browser Back
+      }
+      io.emit('tv:close-modals');
       return;
     }
 
-    if (action === 'refresh' && tvState.mode === 'browser') {
+    if (action === 'refresh') {
       if (isExtensionConnected()) {
         sendToExtension({ type: 'refresh' });
-      } else if (activePage && !activePage.isClosed()) {
+      } else if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
         await activePage.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
+      } else if (process.platform === 'win32') {
+        winInput.pressKeys(0x74); // F5 reloads active browser tab
+      } else {
+        io.emit('tv:reload');
       }
     }
   });
 
   socket.on('remote:scroll', async ({ deltaX = 0, deltaY = 0 }) => {
-    if (tvState.mode === 'browser' && isExtensionConnected()) {
+    if (isExtensionConnected()) {
       sendToExtension({ type: 'scroll', deltaX, deltaY });
       return;
     }
@@ -1039,59 +1055,80 @@ io.on('connection', async (socket) => {
       } catch (_) {
         // Ignore transient scroll errors
       }
-    } else {
-      io.emit('tv:scroll', { deltaY });
+      return;
     }
+    if (process.platform === 'win32') {
+      winInput.scroll(deltaX, deltaY);
+      return;
+    }
+    io.emit('tv:scroll', { deltaY });
   });
 
   socket.on('remote:pointer', async ({ type, normX, normY, dx, dy }) => {
-    if (tvState.mode === 'browser' && isExtensionConnected()) {
+    if (isExtensionConnected()) {
       sendToExtension({ type: 'pointer', action: type, normX, normY, dx, dy });
       return;
     }
-    if (tvState.mode !== 'browser' || !activePage || activePage.isClosed()) {
+    if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
+      try {
+        const vp = await activePage.evaluate(() => ({
+          w: window.innerWidth || 1280,
+          h: window.innerHeight || 720
+        }));
+
+        if (type === 'delta') {
+          cursorPos.x = Math.max(0, Math.min(vp.w - 1, cursorPos.x + (dx || 0)));
+          cursorPos.y = Math.max(0, Math.min(vp.h - 1, cursorPos.y + (dy || 0)));
+          await activePage.mouse.move(cursorPos.x, cursorPos.y);
+        } else if (type === 'click-cursor') {
+          await activePage.mouse.click(cursorPos.x, cursorPos.y);
+        } else if (type === 'tap' && typeof normX === 'number' && typeof normY === 'number') {
+          const x = Math.round(Math.max(0, Math.min(1, normX)) * vp.w);
+          const y = Math.round(Math.max(0, Math.min(1, normY)) * vp.h);
+          cursorPos = { x, y };
+          await activePage.mouse.click(x, y);
+        }
+      } catch (_) {
+        // Ignore transient pointer errors
+      }
       return;
     }
-    try {
-      const vp = await activePage.evaluate(() => ({
-        w: window.innerWidth || 1280,
-        h: window.innerHeight || 720
-      }));
-
+    if (process.platform === 'win32') {
       if (type === 'delta') {
-        cursorPos.x = Math.max(0, Math.min(vp.w - 1, cursorPos.x + (dx || 0)));
-        cursorPos.y = Math.max(0, Math.min(vp.h - 1, cursorPos.y + (dy || 0)));
-        await activePage.mouse.move(cursorPos.x, cursorPos.y);
+        winInput.moveBy(dx || 0, dy || 0);
       } else if (type === 'click-cursor') {
-        await activePage.mouse.click(cursorPos.x, cursorPos.y);
+        winInput.click();
       } else if (type === 'tap' && typeof normX === 'number' && typeof normY === 'number') {
-        const x = Math.round(Math.max(0, Math.min(1, normX)) * vp.w);
-        const y = Math.round(Math.max(0, Math.min(1, normY)) * vp.h);
-        cursorPos = { x, y };
-        await activePage.mouse.click(x, y);
+        winInput.tapNormalized(normX, normY);
       }
-    } catch (_) {
-      // Ignore transient pointer errors
     }
   });
 
   socket.on('remote:type', async ({ text, key }) => {
-    if (tvState.mode === 'browser' && isExtensionConnected()) {
+    if (isExtensionConnected()) {
       sendToExtension({ type: 'type', text, key });
       return;
     }
-    if (tvState.mode !== 'browser' || !activePage || activePage.isClosed()) {
+    if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
+      try {
+        if (typeof text === 'string' && text.length > 0) {
+          await activePage.keyboard.type(text, { delay: 10 });
+        }
+        if (typeof key === 'string' && key.length > 0) {
+          await activePage.keyboard.press(key);
+        }
+      } catch (_) {
+        // Ignore transient keyboard errors
+      }
       return;
     }
-    try {
+    if (process.platform === 'win32') {
       if (typeof text === 'string' && text.length > 0) {
-        await activePage.keyboard.type(text, { delay: 10 });
+        winInput.typeText(text);
       }
-      if (typeof key === 'string' && key.length > 0) {
-        await activePage.keyboard.press(key);
-      }
-    } catch (_) {
-      // Ignore transient keyboard errors
+      if (key === 'Enter') winInput.pressKeys(0x0D);
+      else if (key === 'Backspace') winInput.pressKeys(0x08);
+      else if (key === 'Escape') winInput.pressKeys(0x1B);
     }
   });
 
@@ -1100,7 +1137,24 @@ io.on('connection', async (socket) => {
       sendToExtension({ type: 'media', command, value });
       return;
     }
-    await executeMediaCommand(command, value);
+    if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
+      await executeMediaCommand(command, value);
+      return;
+    }
+    if (process.platform === 'win32') {
+      const vkMap = {
+        togglePlay: 0xB3, // VK_MEDIA_PLAY_PAUSE
+        volumeUp: 0xAF,   // VK_VOLUME_UP
+        volumeDown: 0xAE, // VK_VOLUME_DOWN
+        toggleMute: 0xAD, // VK_VOLUME_MUTE
+        rewind10: 0x4A,   // J
+        forward10: 0x4C,  // L
+        toggleFullscreen: 0x46 // F
+      };
+      if (vkMap[command]) {
+        winInput.pressKeys(vkMap[command]);
+      }
+    }
   });
 
   socket.on('disconnect', () => {
@@ -1110,6 +1164,7 @@ io.on('connection', async (socket) => {
 
 // Graceful shutdown
 async function shutdown() {
+  winInput.dispose();
   await closeActiveBrowser(true);
   server.close(() => process.exit(0));
 }
