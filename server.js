@@ -243,10 +243,35 @@ let tvState = {
 };
 
 let activeBrowser = null;
+let tvPage = null;
+let tvBrowserPromise = null;
 let activePage = null;
+const appPages = new Set();
 let mediaPollTimer = null;
 let cursorPos = { x: 640, y: 360 };
 let cachedPairInfo = null;
+
+function findSystemChromePath() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium'
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return puppeteer.executablePath();
+}
 
 async function getPairInfo() {
   const localIp = getLocalIpAddress();
@@ -390,26 +415,28 @@ function stopMediaPoller() {
 
 function attachPageListeners(page) {
   page.on('close', async () => {
+    appPages.delete(page);
+    if (page === tvPage) {
+      tvPage = null;
+    }
     if (activeBrowser && activePage === page) {
-      try {
-        const remaining = await activeBrowser.pages();
+      if (appPages.size > 0) {
+        const remaining = Array.from(appPages).filter((p) => !p.isClosed());
         if (remaining.length > 0) {
           activePage = remaining[remaining.length - 1];
           await activePage.bringToFront().catch(() => {});
-        } else {
-          await closeActiveBrowser();
+          return;
         }
-      } catch (_) {
-        // Browser already closed
       }
+      await closeActiveBrowser();
     }
   });
 }
 
-async function closeActiveBrowser() {
+async function closeActiveBrowser(closeWholeWindow = false) {
   stopMediaPoller();
-  const browserToClose = activeBrowser;
-  activeBrowser = null;
+  const pagesToClose = Array.from(appPages);
+  appPages.clear();
   activePage = null;
 
   tvState.mode = 'home';
@@ -420,52 +447,63 @@ async function closeActiveBrowser() {
   tvState.mediaState = defaultMediaState();
   broadcastState();
 
-  if (browserToClose) {
-    try {
-      await browserToClose.close();
-    } catch (_) {
-      // Ignore if already terminated
+  for (const p of pagesToClose) {
+    if (p && p !== tvPage && !p.isClosed()) {
+      await p.close().catch(() => {});
     }
+  }
+
+  if (closeWholeWindow) {
+    const browserToClose = activeBrowser;
+    activeBrowser = null;
+    tvPage = null;
+    if (browserToClose) {
+      await browserToClose.close().catch(() => {});
+    }
+    return;
+  }
+
+  if (tvPage && !tvPage.isClosed()) {
+    await tvPage.bringToFront().catch(() => {});
   }
 }
 
-async function launchVisibleBrowser() {
-  return puppeteer.launch({
-    headless: false,
-    defaultViewport: null,
-    userDataDir: CHROME_PROFILE_DIR,
-    ignoreDefaultArgs: ['--enable-automation'],
-    args: [
-      '--kiosk',
-      '--start-fullscreen',
-      '--new-window',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--autoplay-policy=no-user-gesture-required',
-      '--disable-infobars',
-      '--disable-session-crashed-bubble',
-      '--disable-features=TranslateUI'
-    ]
-  });
-}
-
-async function launchApp(appItem) {
-  if (!appItem || tvState.isLaunching) return;
-
-  tvState.isLaunching = true;
-  tvState.launchError = null;
-  tvState.activeApp = appItem;
-  broadcastState();
-
-  try {
-    if (activeBrowser) {
-      await closeActiveBrowser();
-      tvState.isLaunching = true;
-      tvState.activeApp = appItem;
-      broadcastState();
+async function ensureTvBrowser() {
+  if (activeBrowser && activeBrowser.connected) {
+    if (!tvPage || tvPage.isClosed()) {
+      const pages = await activeBrowser.pages().catch(() => []);
+      tvPage = pages.find((p) => !appPages.has(p)) || (await activeBrowser.newPage());
+      if (!tvPage.url().includes(`localhost:${PORT}/tv`)) {
+        await tvPage.goto(`http://localhost:${PORT}/tv`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      }
     }
+    return activeBrowser;
+  }
 
-    const browser = await launchVisibleBrowser();
+  if (tvBrowserPromise) {
+    return tvBrowserPromise;
+  }
+
+  tvBrowserPromise = (async () => {
+    const executablePath = findSystemChromePath();
+    console.log(`[Browser] Launching ${executablePath}`);
+
+    const browser = await puppeteer.launch({
+      executablePath,
+      headless: false,
+      defaultViewport: null,
+      userDataDir: CHROME_PROFILE_DIR,
+      ignoreDefaultArgs: ['--enable-automation'],
+      args: [
+        '--start-fullscreen',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--autoplay-policy=no-user-gesture-required',
+        '--disable-infobars',
+        '--disable-session-crashed-bubble',
+        '--disable-features=TranslateUI'
+      ]
+    });
 
     activeBrowser = browser;
 
@@ -473,7 +511,9 @@ async function launchApp(appItem) {
       if (activeBrowser === browser) {
         stopMediaPoller();
         activeBrowser = null;
+        tvPage = null;
         activePage = null;
+        appPages.clear();
         tvState.mode = 'home';
         tvState.activeApp = null;
         tvState.currentUrl = null;
@@ -485,26 +525,64 @@ async function launchApp(appItem) {
     });
 
     browser.on('targetcreated', async (target) => {
-      if (target.type() === 'page') {
-        try {
-          const newPage = await target.page();
-          if (newPage) {
-            activePage = newPage;
-            attachPageListeners(newPage);
-            await newPage.bringToFront().catch(() => {});
-          }
-        } catch (_) {
-          // Ignore transient target errors
+      if (target.type() !== 'page') return;
+      if (tvState.mode !== 'browser' && !tvState.isLaunching) return;
+      try {
+        const newPage = await target.page();
+        if (newPage && newPage !== tvPage && !appPages.has(newPage)) {
+          appPages.add(newPage);
+          activePage = newPage;
+          attachPageListeners(newPage);
+          await newPage.bringToFront().catch(() => {});
         }
+      } catch (_) {
+        // Ignore transient target errors
       }
     });
 
     const pages = await browser.pages();
-    const page = pages[0] || (await browser.newPage());
+    tvPage = pages[0] || (await browser.newPage());
+    attachPageListeners(tvPage);
+    await tvPage.goto(`http://localhost:${PORT}/tv`, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+    await tvPage.bringToFront().catch(() => {});
+
+    return browser;
+  })();
+
+  try {
+    return await tvBrowserPromise;
+  } finally {
+    tvBrowserPromise = null;
+  }
+}
+
+async function launchApp(appItem) {
+  if (!appItem || tvState.isLaunching) return;
+
+  tvState.isLaunching = true;
+  tvState.launchError = null;
+  tvState.activeApp = appItem;
+  broadcastState();
+
+  try {
+    const browser = await ensureTvBrowser();
+
+    // Close any previously opened streaming app tabs while keeping the TV home tab open
+    if (appPages.size > 0) {
+      for (const oldPage of Array.from(appPages)) {
+        if (oldPage && oldPage !== tvPage && !oldPage.isClosed()) {
+          await oldPage.close().catch(() => {});
+        }
+      }
+      appPages.clear();
+    }
+
+    const page = await browser.newPage();
+    appPages.add(page);
     activePage = page;
     attachPageListeners(page);
 
-    // Prevent headless/automation detection quirks on streaming platforms
+    // Prevent automation detection quirks on streaming platforms
     await page.evaluateOnNewDocument(() => {
       Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     });
@@ -515,23 +593,8 @@ async function launchApp(appItem) {
     tvState.pageTitle = appItem.name;
     broadcastState();
 
-    const currentPageUrl = page.url();
-    if (!currentPageUrl || currentPageUrl === 'about:blank') {
-      await page.goto(appItem.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    }
+    await page.goto(appItem.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.bringToFront().catch(() => {});
-
-    try {
-      const cdp = await page.createCDPSession();
-      const { windowId } = await cdp.send('Browser.getWindowForTarget');
-      await cdp.send('Browser.setWindowBounds', {
-        windowId,
-        bounds: { windowState: 'fullscreen' }
-      });
-      await cdp.detach().catch(() => {});
-    } catch (_) {
-      // Ignore if window bounds cannot be modified
-    }
 
     const vp = await page.evaluate(() => ({
       w: window.innerWidth || 1280,
@@ -902,7 +965,7 @@ io.on('connection', async (socket) => {
 
 // Graceful shutdown
 async function shutdown() {
-  await closeActiveBrowser();
+  await closeActiveBrowser(true);
   server.close(() => process.exit(0));
 }
 
@@ -920,4 +983,10 @@ server.listen(PORT, '0.0.0.0', async () => {
   console.log(`  Phone Remote (Wi-Fi):  ${pairInfo.remoteUrl}`);
   console.log('====================================================');
   console.log('');
+
+  if (process.env.AUTO_OPEN_TV !== 'false') {
+    ensureTvBrowser().catch((err) => {
+      console.error('[Browser] Auto-open TV failed:', err.message);
+    });
+  }
 });
