@@ -227,6 +227,15 @@ async function handleCommand(msg) {
       break;
     }
 
+    case 'closeTab': {
+      const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const targetTab = (active && active.id !== tvTabId) ? active : await getTargetTab(false);
+      if (targetTab && targetTab.id && targetTab.id !== tvTabId) {
+        await chrome.tabs.remove(targetTab.id).catch(() => {});
+      }
+      break;
+    }
+
     case 'scroll':
       await runInTab((dx, dy) => {
         const cur = window.__tvCursor || { x: window.innerWidth / 2, y: window.innerHeight / 2 };

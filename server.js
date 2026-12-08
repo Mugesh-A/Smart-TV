@@ -1046,6 +1046,18 @@ io.on('connection', async (socket) => {
       } else {
         io.emit('tv:reload');
       }
+      return;
+    }
+
+    if (action === 'closeTab') {
+      if (isExtensionConnected()) {
+        sendToExtension({ type: 'closeTab' });
+      } else if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
+        await activePage.close().catch(() => {});
+      } else if (process.platform === 'win32') {
+        openedNativeTab = false;
+        winInput.pressKeys(0x11, 0x57); // Ctrl+W closes active Chrome tab
+      }
     }
   });
 
