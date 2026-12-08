@@ -1,0 +1,8 @@
+node_modules/
+chrome-profile/
+apps.json
+apps.json.tmp
+*.log
+.env
+.DS_Store
+Thumbs.db

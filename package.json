@@ -1,0 +1,15 @@
+{
+  "name": "smart-tv-remote",
+  "version": "1.0.0",
+  "description": "Locally hosted Smart TV OS & Phone Remote web application using Express, Socket.io, Puppeteer, and QRCode.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "puppeteer": "^24.4.0",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.1"
+  }
+}
