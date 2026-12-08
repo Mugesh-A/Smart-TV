@@ -824,6 +824,8 @@
 
     let wasPlaying = false;
     let isSeeking = false;
+    let isExtensionReady = false;
+    let hasLiveDuration = false;
     let pointerMode = 'cursor'; // 'cursor' (default: mouse + tap + 2-finger/strip scroll) | 'scroll'
 
     function haptic(ms = 12) {
@@ -1088,13 +1090,19 @@
 
     seekSlider.addEventListener('input', () => {
       isSeeking = true;
-      timeCurrent.textContent = formatTime(Number(seekSlider.value));
+      const val = Number(seekSlider.value);
+      timeCurrent.textContent = hasLiveDuration ? formatTime(val) : `${Math.round(val)}%`;
     });
 
     seekSlider.addEventListener('change', () => {
       isSeeking = false;
       haptic(10);
-      socket.emit('remote:media', { command: 'seek', value: Number(seekSlider.value) });
+      const val = Number(seekSlider.value);
+      if (hasLiveDuration) {
+        socket.emit('remote:media', { command: 'seek', value: val });
+      } else {
+        socket.emit('remote:media', { command: 'seek', percent: val });
+      }
     });
 
     function renderMediaState(media) {
@@ -1119,6 +1127,11 @@
         mediaLiveBadge.classList.remove('live');
         playPauseIcon.innerHTML = '<polygon points="6 3 20 12 6 21 6 3"/>';
         playPauseLabel.textContent = 'Play';
+      } else if (!isExtensionReady) {
+        mediaLiveBadge.textContent = 'BASIC MEDIA MODE';
+        mediaLiveBadge.classList.remove('live');
+        playPauseIcon.innerHTML = '<polygon points="6 3 20 12 6 21 6 3"/>';
+        playPauseLabel.textContent = 'Play / Pause';
       } else {
         mediaLiveBadge.textContent = 'NO VIDEO DETECTED';
         mediaLiveBadge.classList.remove('live');
@@ -1126,7 +1139,14 @@
         playPauseLabel.textContent = 'Play / Pause';
       }
 
-      mediaTitle.textContent = media.title || 'Open a video on your TV to control playback';
+      if (media.title) {
+        mediaTitle.textContent = media.title;
+      } else if (!isExtensionReady) {
+        mediaTitle.textContent = 'Load extension/ in chrome://extensions for live video time & scroller (slider jumps 0%–90%)';
+      } else {
+        mediaTitle.textContent = 'Open a video on your TV to control playback';
+      }
+
       const volPct = Math.round((media.volume ?? 1) * 100);
       volumeReadout.textContent = media.muted ? 'Muted' : `Vol ${volPct}%`;
 
@@ -1136,12 +1156,20 @@
       btnFullscreen.classList.toggle('active-state', Boolean(media.isFullscreen));
       fsLabel.textContent = media.isFullscreen ? 'Exit Full' : 'Fullscreen';
 
+      const dur = media.duration || 0;
+      hasLiveDuration = Boolean(media.hasVideo && dur > 0);
       if (!isSeeking) {
-        const dur = media.duration || 0;
-        seekSlider.max = dur > 0 ? dur : 100;
-        seekSlider.value = dur > 0 ? Math.min(dur, media.currentTime || 0) : 0;
-        timeCurrent.textContent = formatTime(media.currentTime || 0);
-        timeDuration.textContent = formatTime(dur);
+        if (hasLiveDuration) {
+          seekSlider.max = dur;
+          seekSlider.value = Math.min(dur, media.currentTime || 0);
+          timeCurrent.textContent = formatTime(media.currentTime || 0);
+          timeDuration.textContent = formatTime(dur);
+        } else {
+          seekSlider.max = 100;
+          seekSlider.value = 0;
+          timeCurrent.textContent = '0%';
+          timeDuration.textContent = '100%';
+        }
       }
     }
 
@@ -1240,6 +1268,7 @@
 
     socket.on('tv:state', (state) => {
       if (!state) return;
+      isExtensionReady = Boolean(state.extensionConnected);
       if (state.mode === 'browser') {
         nowModeLabel.textContent = 'Active on TV';
         nowTitleText.textContent = state.pageTitle || (state.activeApp && state.activeApp.name) || 'Website';

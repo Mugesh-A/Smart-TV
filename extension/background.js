@@ -5,6 +5,7 @@ let heartbeatTimer = null;
 let mediaPollTimer = null;
 let activeAppTabId = null;
 let tvTabId = null;
+let activeVideoFrameId = null;
 const appTabIds = new Set();
 
 async function restoreSessionState() {
@@ -45,20 +46,23 @@ async function findTvTab() {
 }
 
 async function getTargetTab(allowTvTab = false) {
+  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (active && active.url && !active.url.startsWith('chrome://')) {
+    if (allowTvTab || active.id !== tvTabId) {
+      return active;
+    }
+  }
   if (activeAppTabId !== null) {
     try {
       const tab = await chrome.tabs.get(activeAppTabId);
-      if (tab) return tab;
+      if (tab && tab.url && !tab.url.startsWith('chrome://')) return tab;
     } catch (_) {
       appTabIds.delete(activeAppTabId);
       activeAppTabId = null;
       persistSessionState();
     }
   }
-  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!active || !active.url || active.url.startsWith('chrome://')) return null;
-  if (!allowTvTab && active.id === tvTabId) return null;
-  return active;
+  return null;
 }
 
 function stopMediaPoller() {
@@ -70,14 +74,41 @@ function stopMediaPoller() {
 
 async function pollTabMedia() {
   const tab = await getTargetTab(false);
-  if (!tab || !tab.id) return;
+  if (!tab || !tab.id) {
+    activeVideoFrameId = null;
+    sendToServer({
+      type: 'tab:state',
+      url: '',
+      title: '',
+      mediaState: {
+        hasVideo: false,
+        playing: false,
+        muted: false,
+        volume: 1,
+        currentTime: 0,
+        duration: 0,
+        isFullscreen: false,
+        title: ''
+      }
+    });
+    return;
+  }
 
   try {
     const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
+      target: { tabId: tab.id, allFrames: true },
       world: 'MAIN',
       func: () => {
-        const videos = Array.from(document.querySelectorAll('video'));
+        function collectVideos(root, out = []) {
+          if (!root) return out;
+          for (const v of root.querySelectorAll('video')) out.push(v);
+          for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) collectVideos(el.shadowRoot, out);
+          }
+          return out;
+        }
+
+        const videos = collectVideos(document);
         if (videos.length === 0) {
           return {
             hasVideo: false,
@@ -87,7 +118,8 @@ async function pollTabMedia() {
             currentTime: 0,
             duration: 0,
             isFullscreen: Boolean(document.fullscreenElement),
-            title: document.title || ''
+            title: document.title || '',
+            score: 0
           };
         }
         const scored = videos.map((v) => {
@@ -97,7 +129,8 @@ async function pollTabMedia() {
           return { v, score: (isPlaying ? 1e9 : 0) + area };
         });
         scored.sort((a, b) => b.score - a.score);
-        const v = scored[0].v;
+        const best = scored[0];
+        const v = best.v;
         return {
           hasVideo: true,
           playing: !v.paused && !v.ended && v.readyState >= 2,
@@ -106,18 +139,29 @@ async function pollTabMedia() {
           currentTime: Number.isFinite(v.currentTime) ? Math.floor(v.currentTime) : 0,
           duration: Number.isFinite(v.duration) ? Math.floor(v.duration) : 0,
           isFullscreen: Boolean(document.fullscreenElement),
-          title: document.title || ''
+          title: document.title || '',
+          score: best.score
         };
       }
     });
 
-    if (results && results[0] && results[0].result) {
-      sendToServer({
-        type: 'tab:state',
-        url: tab.url || '',
-        title: tab.title || '',
-        mediaState: results[0].result
-      });
+    if (Array.isArray(results) && results.length > 0) {
+      const videoFrames = results
+        .filter((r) => r && r.result && r.result.hasVideo)
+        .sort((a, b) => (b.result.score || 0) - (a.result.score || 0));
+
+      const chosen = videoFrames[0] || results[0];
+      if (chosen && chosen.result) {
+        activeVideoFrameId = chosen.result.hasVideo ? chosen.frameId : null;
+        const { score, ...mediaState } = chosen.result;
+        if (!mediaState.title) mediaState.title = tab.title || '';
+        sendToServer({
+          type: 'tab:state',
+          url: tab.url || '',
+          title: tab.title || '',
+          mediaState
+        });
+      }
     }
   } catch (_) {}
 }
@@ -368,56 +412,82 @@ async function handleCommand(msg) {
       }, [msg.text || '', msg.key || ''], true);
       break;
 
-    case 'media':
-      await runInTab((command, value) => {
-        const videos = Array.from(document.querySelectorAll('video'));
-        const scored = videos.map((v) => {
-          const rect = v.getBoundingClientRect();
-          const area = Math.max(0, rect.width) * Math.max(0, rect.height);
-          const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
-          return { v, score: (isPlaying ? 1e9 : 0) + area };
-        });
-        scored.sort((a, b) => b.score - a.score);
-        const v = scored.length ? scored[0].v : null;
+    case 'media': {
+      const tab = await getTargetTab(false);
+      if (tab && tab.id) {
+        const target = (typeof activeVideoFrameId === 'number' && msg.command !== 'toggleFullscreen')
+          ? { tabId: tab.id, frameIds: [activeVideoFrameId] }
+          : { tabId: tab.id, allFrames: true };
 
-        if (command === 'toggleFullscreen') {
-          if (document.fullscreenElement) {
-            document.exitFullscreen().catch(() => {});
-            return;
-          }
-          const fsBtn = document.querySelector(
-            '.ytp-fullscreen-button, [data-uia="control-fullscreen-enter"], .vjs-fullscreen-control, [aria-label*="Full screen" i], [aria-label*="Fullscreen" i]'
-          );
-          if (fsBtn) {
-            fsBtn.click();
-            return;
-          }
-          v?.requestFullscreen?.().catch(() => {});
-          return;
-        }
+        await chrome.scripting.executeScript({
+          target,
+          world: 'MAIN',
+          args: [msg.command, msg.value ?? null, msg.percent ?? null],
+          func: (command, value, percent) => {
+            function collectVideos(root, out = []) {
+              if (!root) return out;
+              for (const v of root.querySelectorAll('video')) out.push(v);
+              for (const el of root.querySelectorAll('*')) {
+                if (el.shadowRoot) collectVideos(el.shadowRoot, out);
+              }
+              return out;
+            }
 
-        if (!v) return;
-        if (command === 'togglePlay') {
-          if (v.paused || v.ended) v.play().catch(() => {});
-          else v.pause();
-        } else if (command === 'rewind10') {
-          v.currentTime = Math.max(0, (v.currentTime || 0) - 10);
-        } else if (command === 'forward10') {
-          v.currentTime = Math.min(Number.isFinite(v.duration) ? v.duration : Infinity, (v.currentTime || 0) + 10);
-        } else if (command === 'volumeUp') {
-          v.muted = false;
-          v.volume = Math.min(1, Number((v.volume + 0.1).toFixed(2)));
-        } else if (command === 'volumeDown') {
-          v.volume = Math.max(0, Number((v.volume - 0.1).toFixed(2)));
-          if (v.volume === 0) v.muted = true;
-        } else if (command === 'toggleMute') {
-          v.muted = !v.muted;
-        } else if (command === 'seek' && typeof value === 'number') {
-          v.currentTime = Math.max(0, Math.min(Number.isFinite(v.duration) ? v.duration : value, value));
-        }
-      }, [msg.command, msg.value ?? null], false);
+            const videos = collectVideos(document);
+            const scored = videos.map((v) => {
+              const rect = v.getBoundingClientRect();
+              const area = Math.max(0, rect.width) * Math.max(0, rect.height);
+              const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
+              return { v, score: (isPlaying ? 1e9 : 0) + area };
+            });
+            scored.sort((a, b) => b.score - a.score);
+            const v = scored.length ? scored[0].v : null;
+
+            if (command === 'toggleFullscreen') {
+              if (document.fullscreenElement) {
+                document.exitFullscreen().catch(() => {});
+                return;
+              }
+              const fsBtn = document.querySelector(
+                '.ytp-fullscreen-button, [data-uia="control-fullscreen-enter"], .vjs-fullscreen-control, [aria-label*="Full screen" i], [aria-label*="Fullscreen" i]'
+              );
+              if (fsBtn) {
+                fsBtn.click();
+                return;
+              }
+              v?.requestFullscreen?.().catch(() => {});
+              return;
+            }
+
+            if (!v) return;
+            if (command === 'togglePlay') {
+              if (v.paused || v.ended) v.play().catch(() => {});
+              else v.pause();
+            } else if (command === 'rewind10') {
+              v.currentTime = Math.max(0, (v.currentTime || 0) - 10);
+            } else if (command === 'forward10') {
+              v.currentTime = Math.min(Number.isFinite(v.duration) ? v.duration : Infinity, (v.currentTime || 0) + 10);
+            } else if (command === 'volumeUp') {
+              v.muted = false;
+              v.volume = Math.min(1, Number((v.volume + 0.1).toFixed(2)));
+            } else if (command === 'volumeDown') {
+              v.volume = Math.max(0, Number((v.volume - 0.1).toFixed(2)));
+              if (v.volume === 0) v.muted = true;
+            } else if (command === 'toggleMute') {
+              v.muted = !v.muted;
+            } else if (command === 'seek') {
+              if (typeof value === 'number' && Number.isFinite(value)) {
+                v.currentTime = Math.max(0, Math.min(Number.isFinite(v.duration) ? v.duration : value, value));
+              } else if (typeof percent === 'number' && Number.isFinite(v.duration) && v.duration > 0) {
+                v.currentTime = Math.max(0, Math.min(v.duration, (percent / 100) * v.duration));
+              }
+            }
+          }
+        }).catch(() => {});
+      }
       await pollTabMedia();
       break;
+    }
   }
 }
 
@@ -437,6 +507,8 @@ function connect() {
     await restoreSessionState();
     await findTvTab();
     sendToServer({ type: 'ext:hello' });
+    startMediaPoller();
+    pollTabMedia();
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
       sendToServer({ type: 'ext:ping' });
@@ -485,6 +557,16 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   if (tvTabId === tabId) {
     tvTabId = null;
     persistSessionState();
+  }
+});
+
+chrome.tabs.onActivated.addListener(() => {
+  pollTabMedia();
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'complete') {
+    pollTabMedia();
   }
 });
 

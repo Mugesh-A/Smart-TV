@@ -1149,9 +1149,9 @@ io.on('connection', async (socket) => {
     }
   });
 
-  socket.on('remote:media', async ({ command, value }) => {
+  socket.on('remote:media', async ({ command, value, percent }) => {
     if (isExtensionConnected()) {
-      sendToExtension({ type: 'media', command, value });
+      sendToExtension({ type: 'media', command, value, percent });
       return;
     }
     if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
@@ -1159,6 +1159,12 @@ io.on('connection', async (socket) => {
       return;
     }
     if (process.platform === 'win32') {
+      if (command === 'seek' && typeof percent === 'number' && Number.isFinite(percent)) {
+        // YouTube & many players jump to 0%-90% with keys '0'-'9'
+        const digit = Math.max(0, Math.min(9, Math.round(percent / 10)));
+        winInput.pressKeys(0x30 + digit);
+        return;
+      }
       const vkMap = {
         togglePlay: 0xB3, // VK_MEDIA_PLAY_PAUSE
         volumeUp: 0xAF,   // VK_VOLUME_UP
