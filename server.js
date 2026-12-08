@@ -212,11 +212,14 @@ async function fetchSiteMetadata(parsedUrl) {
 // --- Express, Socket.io & Extension WebSocket Setup ---
 const app = express();
 const server = http.createServer(app);
+server.setMaxListeners(50);
 const io = new Server(server, {
   cors: { origin: '*' },
   destroyUpgrade: false
 });
+io.setMaxListeners(50);
 const extWss = new WebSocketServer({ noServer: true });
+extWss.setMaxListeners(50);
 let extSocket = null;
 
 function isExtensionConnected() {
@@ -235,6 +238,8 @@ server.on('upgrade', (req, socket, head) => {
     extWss.handleUpgrade(req, socket, head, (ws) => {
       extWss.emit('connection', ws, req);
     });
+  } else if (!pathname.startsWith('/socket.io')) {
+    socket.destroy();
   }
 });
 
@@ -1163,7 +1168,10 @@ io.on('connection', async (socket) => {
 });
 
 // Graceful shutdown
+let isShuttingDown = false;
 async function shutdown() {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   winInput.dispose();
   await closeActiveBrowser(true);
   server.close(() => process.exit(0));
