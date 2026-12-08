@@ -629,6 +629,30 @@
     @keyframes spin {
       to { transform: rotate(360deg); }
     }
+
+    .tv-toast {
+      position: fixed;
+      bottom: 28px;
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      z-index: 70;
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #f8fafc;
+      padding: 12px 22px;
+      border-radius: 999px;
+      font-size: 0.98rem;
+      font-weight: 600;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.6);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease, transform 0.25s ease;
+    }
+
+    .tv-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
   </style>
 </head>
 <body>
@@ -640,9 +664,15 @@
         <div class="brand-logo">TV</div>
         <div>
           <div class="brand-title">Smart TV OS</div>
-          <div class="status-pill">
-            <span class="status-dot" id="remoteDot"></span>
-            <span id="remoteStatusText">Waiting for phone remote...</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <div class="status-pill">
+              <span class="status-dot" id="remoteDot"></span>
+              <span id="remoteStatusText">Waiting for phone remote...</span>
+            </div>
+            <div class="status-pill" id="extPill" title="Load smart-tv-remote/extension in chrome://extensions for full tab & media remote control">
+              <span class="status-dot" id="extDot"></span>
+              <span id="extStatusText">New Tab Mode (Extension optional)</span>
+            </div>
           </div>
         </div>
       </div>
@@ -735,6 +765,8 @@
     </p>
     <button class="tv-btn" id="overlayHomeBtn" type="button">Return to TV Home</button>
   </div>
+
+  <div class="tv-toast" id="tvToast"></div>
 
   <script src="/socket.io/socket.io.js"></script>
   <script>
@@ -896,10 +928,20 @@
         remoteStatusText.textContent = 'Waiting for phone remote...';
       }
 
+      const extDot = document.getElementById('extDot');
+      const extStatusText = document.getElementById('extStatusText');
+      if (currentState.extensionConnected) {
+        extDot.classList.add('online');
+        extStatusText.textContent = 'Chrome Extension Bridge Active';
+      } else {
+        extDot.classList.remove('online');
+        extStatusText.textContent = 'Opens in New Tab (Load extension/ for full media control)';
+      }
+
       if (currentState.isLaunching) {
         activeOverlay.classList.add('visible');
         overlayTitle.textContent = `Launching ${currentState.activeApp ? currentState.activeApp.name : 'App'}...`;
-        overlaySub.textContent = 'Opening fullscreen Smart TV browser window...';
+        overlaySub.textContent = 'Opening new tab in your Google Chrome browser...';
       } else if (currentState.mode === 'browser') {
         activeOverlay.classList.add('visible');
         overlayTitle.textContent = `Now Active: ${currentState.pageTitle || currentState.activeApp?.name || 'Website'}`;
@@ -1018,6 +1060,16 @@
 
     socket.on('tv:scroll', ({ deltaY }) => {
       window.scrollBy({ top: deltaY, behavior: 'smooth' });
+    });
+
+    let toastTimer = null;
+    socket.on('tv:toast', ({ message }) => {
+      if (!message) return;
+      const el = document.getElementById('tvToast');
+      el.textContent = message;
+      el.classList.add('show');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
     });
   </script>
 </body>

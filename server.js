@@ -3,7 +3,9 @@ const http = require('http');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 const { Server } = require('socket.io');
+const { WebSocketServer } = require('ws');
 const puppeteer = require('puppeteer');
 const QRCode = require('qrcode');
 
@@ -204,11 +206,86 @@ async function fetchSiteMetadata(parsedUrl) {
   };
 }
 
-// --- Express & Socket.io Setup ---
+// --- Express, Socket.io & Extension WebSocket Setup ---
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: '*' }
+  cors: { origin: '*' },
+  destroyUpgrade: false
+});
+const extWss = new WebSocketServer({ noServer: true });
+let extSocket = null;
+
+function isExtensionConnected() {
+  return Boolean(extSocket && extSocket.readyState === 1);
+}
+
+function sendToExtension(payload) {
+  if (!isExtensionConnected()) return false;
+  extSocket.send(JSON.stringify(payload));
+  return true;
+}
+
+server.on('upgrade', (req, socket, head) => {
+  const pathname = (req.url || '').split('?')[0];
+  if (pathname === '/ext') {
+    extWss.handleUpgrade(req, socket, head, (ws) => {
+      extWss.emit('connection', ws, req);
+    });
+  }
+});
+
+extWss.on('connection', (ws) => {
+  extSocket = ws;
+  tvState.extensionConnected = true;
+  broadcastState();
+
+  ws.on('message', (raw) => {
+    try {
+      const msg = JSON.parse(raw.toString());
+      if (msg.type === 'app:opened') {
+        tvState.mode = 'browser';
+        tvState.isLaunching = false;
+        tvState.currentUrl = msg.url || tvState.currentUrl;
+        tvState.pageTitle = msg.title || tvState.pageTitle;
+        broadcastState();
+      } else if (msg.type === 'app:closed') {
+        tvState.mode = 'home';
+        tvState.activeApp = null;
+        tvState.currentUrl = null;
+        tvState.pageTitle = '';
+        tvState.isLaunching = false;
+        tvState.mediaState = defaultMediaState();
+        broadcastState();
+      } else if (msg.type === 'tab:state') {
+        const prevJson = JSON.stringify(tvState.mediaState);
+        const nextJson = JSON.stringify(msg.mediaState || defaultMediaState());
+        const urlChanged = msg.url && msg.url !== tvState.currentUrl;
+        const titleChanged = msg.title && msg.title !== tvState.pageTitle;
+
+        if (msg.mediaState) tvState.mediaState = msg.mediaState;
+        if (msg.url) tvState.currentUrl = msg.url;
+        if (msg.title) tvState.pageTitle = msg.title;
+
+        if (prevJson !== nextJson) {
+          io.emit('media:state', tvState.mediaState);
+        }
+        if (urlChanged || titleChanged) {
+          broadcastState();
+        }
+      }
+    } catch (_) {
+      // Ignore malformed extension messages
+    }
+  });
+
+  ws.on('close', () => {
+    if (extSocket === ws) {
+      extSocket = null;
+      tvState.extensionConnected = false;
+      broadcastState();
+    }
+  });
 });
 
 app.use(express.json());
@@ -239,7 +316,8 @@ let tvState = {
   launchError: null,
   mediaState: defaultMediaState(),
   connectedRemotes: 0,
-  connectedTVs: 0
+  connectedTVs: 0,
+  extensionConnected: false
 };
 
 let activeBrowser = null;
@@ -556,9 +634,44 @@ async function ensureTvBrowser() {
   }
 }
 
+function openTabInExistingChrome(url) {
+  const chromePath = findSystemChromePath();
+  const child = spawn(chromePath, [url], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: false
+  });
+  child.unref();
+}
+
 async function launchApp(appItem) {
   if (!appItem || tvState.isLaunching) return;
 
+  // Priority 1: Chrome Extension Bridge (opens a new tab in the user's exact existing Chrome with full remote control)
+  if (isExtensionConnected()) {
+    tvState.isLaunching = true;
+    tvState.launchError = null;
+    tvState.activeApp = appItem;
+    tvState.currentUrl = appItem.url;
+    tvState.pageTitle = appItem.name;
+    broadcastState();
+
+    sendToExtension({ type: 'launch', app: appItem });
+    return;
+  }
+
+  // Priority 2: Open directly as a new tab in the user's already-installed Google Chrome (no Chrome for Testing)
+  if (process.env.USE_PUPPETEER !== 'true') {
+    openTabInExistingChrome(appItem.url);
+    tvState.mode = 'home';
+    tvState.isLaunching = false;
+    tvState.activeApp = appItem;
+    io.emit('tv:toast', { message: `Opened ${appItem.name} in a new Chrome tab` });
+    broadcastState();
+    return;
+  }
+
+  // Optional Puppeteer mode (only when USE_PUPPETEER=true)
   tvState.isLaunching = true;
   tvState.launchError = null;
   tvState.activeApp = appItem;
@@ -827,6 +940,11 @@ io.on('connection', async (socket) => {
   });
 
   socket.on('remote:dpad', async ({ direction }) => {
+    if (tvState.mode === 'browser' && isExtensionConnected()) {
+      sendToExtension({ type: 'dpad', direction });
+      return;
+    }
+
     if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
       const keyMap = {
         up: 'ArrowUp',
@@ -874,11 +992,18 @@ io.on('connection', async (socket) => {
 
   socket.on('remote:action', async ({ action }) => {
     if (action === 'home') {
+      if (isExtensionConnected()) {
+        sendToExtension({ type: 'home' });
+      }
       await closeActiveBrowser();
       return;
     }
 
     if (action === 'back') {
+      if (tvState.mode === 'browser' && isExtensionConnected()) {
+        sendToExtension({ type: 'back' });
+        return;
+      }
       if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
         try {
           const wentBack = await activePage.goBack({ waitUntil: 'domcontentloaded', timeout: 8000 });
@@ -894,12 +1019,20 @@ io.on('connection', async (socket) => {
       return;
     }
 
-    if (action === 'refresh' && tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
-      await activePage.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
+    if (action === 'refresh' && tvState.mode === 'browser') {
+      if (isExtensionConnected()) {
+        sendToExtension({ type: 'refresh' });
+      } else if (activePage && !activePage.isClosed()) {
+        await activePage.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
+      }
     }
   });
 
   socket.on('remote:scroll', async ({ deltaX = 0, deltaY = 0 }) => {
+    if (tvState.mode === 'browser' && isExtensionConnected()) {
+      sendToExtension({ type: 'scroll', deltaX, deltaY });
+      return;
+    }
     if (tvState.mode === 'browser' && activePage && !activePage.isClosed()) {
       try {
         await activePage.mouse.wheel({ deltaX, deltaY });
@@ -912,6 +1045,10 @@ io.on('connection', async (socket) => {
   });
 
   socket.on('remote:pointer', async ({ type, normX, normY, dx, dy }) => {
+    if (tvState.mode === 'browser' && isExtensionConnected()) {
+      sendToExtension({ type: 'pointer', action: type, normX, normY, dx, dy });
+      return;
+    }
     if (tvState.mode !== 'browser' || !activePage || activePage.isClosed()) {
       return;
     }
@@ -939,6 +1076,10 @@ io.on('connection', async (socket) => {
   });
 
   socket.on('remote:type', async ({ text, key }) => {
+    if (tvState.mode === 'browser' && isExtensionConnected()) {
+      sendToExtension({ type: 'type', text, key });
+      return;
+    }
     if (tvState.mode !== 'browser' || !activePage || activePage.isClosed()) {
       return;
     }
@@ -955,6 +1096,10 @@ io.on('connection', async (socket) => {
   });
 
   socket.on('remote:media', async ({ command, value }) => {
+    if (isExtensionConnected()) {
+      sendToExtension({ type: 'media', command, value });
+      return;
+    }
     await executeMediaCommand(command, value);
   });
 
@@ -984,7 +1129,7 @@ server.listen(PORT, '0.0.0.0', async () => {
   console.log('====================================================');
   console.log('');
 
-  if (process.env.AUTO_OPEN_TV !== 'false') {
+  if (process.env.USE_PUPPETEER === 'true' && process.env.AUTO_OPEN_TV !== 'false') {
     ensureTvBrowser().catch((err) => {
       console.error('[Browser] Auto-open TV failed:', err.message);
     });
